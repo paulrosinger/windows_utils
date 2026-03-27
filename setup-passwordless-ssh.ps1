@@ -50,7 +50,25 @@ if (-not (Test-Path $publicKey)) {
 
 # ── 3/5: Copy public key to remote ──────────────────────────────────────────
 Write-Host "3/5: Copying public key to $User@${TargetHost}:$Port..." -ForegroundColor Green
-$sshPortArg = if ($Port -ne 22) { "-p $Port" } else { "" }
+
+function Build-SshArgs {
+    param(
+        [string[]]$ExtraOptions,
+        [string]$RemoteSpec,
+        [string]$RemoteCommand
+    )
+    $argList = [System.Collections.Generic.List[string]]::new()
+    foreach ($o in $ExtraOptions) { $argList.Add($o) | Out-Null }
+    if ($Port -ne 22) {
+        $argList.Add("-p") | Out-Null
+        $argList.Add("$Port") | Out-Null
+    }
+    $argList.Add($RemoteSpec) | Out-Null
+    if ($null -ne $RemoteCommand -and $RemoteCommand -ne "") {
+        $argList.Add($RemoteCommand) | Out-Null
+    }
+    return ,$argList.ToArray()
+}
 
 try {
     # Read public key content and pass it via echo — avoids broken type|pipe on Windows
@@ -60,7 +78,8 @@ try {
     $remoteCmd = "mkdir -p ~/.ssh && chmod 755 ~ && chmod 700 ~/.ssh && echo '$pubkeyContent' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
 
     Write-Host "  Connecting to $User@$TargetHost (password required this one time)..." -ForegroundColor Gray
-    ssh $sshPortArg "$User@$TargetHost" $remoteCmd
+    $copyArgs = Build-SshArgs -ExtraOptions @() -RemoteSpec "$User@$TargetHost" -RemoteCommand $remoteCmd
+    & ssh @copyArgs
 
     if ($LASTEXITCODE -ne 0) { throw "Remote command exited with code $LASTEXITCODE" }
     Write-Host "  Public key installed on $TargetHost." -ForegroundColor Green
@@ -70,13 +89,48 @@ try {
 }
 
 # ── 4/5: Test passwordless login ─────────────────────────────────────────────
+# Windows ssh often hangs here when: GSSAPI tries Kerberos, or stdin stays open under PowerShell
+# capture. Use -n, disable GSSAPI, force public-key, explicit -i, and a hard process timeout.
 Write-Host "4/5: Testing passwordless SSH..." -ForegroundColor Green
-$testResult = ssh -o BatchMode=yes $sshPortArg "$User@$TargetHost" "echo OK" 2>&1
+$verifyOpts = @(
+    "-n",
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=15",
+    "-o", "GSSAPIAuthentication=no",
+    "-o", "PreferredAuthentications=publickey",
+    "-i", $privateKey
+)
+$verifyArgs = Build-SshArgs -ExtraOptions $verifyOpts -RemoteSpec "$User@$TargetHost" -RemoteCommand "echo OK"
+
+$outFile = [System.IO.Path]::GetTempFileName()
+$errFile = [System.IO.Path]::GetTempFileName()
+$testResult = ""
+try {
+    $proc = Start-Process -FilePath "ssh" -ArgumentList $verifyArgs -PassThru -NoNewWindow `
+        -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    $null = Wait-Process -InputObject $proc -Timeout 30 -ErrorAction SilentlyContinue
+    if (-not $proc.HasExited) {
+        Stop-Process -InputObject $proc -Force -ErrorAction SilentlyContinue
+        Write-Warning "  SSH verify timed out after 30s (connection or server not responding)."
+    } else {
+        $stdout = if (Test-Path $outFile) { (Get-Content -LiteralPath $outFile -Raw) } else { "" }
+        $stderr = if (Test-Path $errFile) { (Get-Content -LiteralPath $errFile -Raw) } else { "" }
+        if ($null -eq $stdout) { $stdout = "" }
+        if ($null -eq $stderr) { $stderr = "" }
+        $testResult = "$stdout$stderr"
+    }
+} finally {
+    Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+}
+
 if ($testResult -match "OK") {
     Write-Host "  ✅ Passwordless SSH is working!" -ForegroundColor Green
 } else {
-    Write-Warning "  Test failed. Debug with: ssh -v $sshPortArg $User@$TargetHost"
-    Write-Warning "  Output: $testResult"
+    $dbgPort = if ($Port -ne 22) { "-p $Port " } else { "" }
+    Write-Warning "  Test failed. Debug with: ssh -v $dbgPort$User@$TargetHost"
+    if ($testResult.Trim().Length -gt 0) {
+        Write-Warning "  Output: $($testResult.Trim())"
+    }
 }
 
 # ── 5/5: Write ~/.ssh/config entry ───────────────────────────────────────────
